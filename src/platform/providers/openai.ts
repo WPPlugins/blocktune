@@ -1,0 +1,323 @@
+/**
+ * WordPress dependencies
+ */
+import { __ } from '@wordpress/i18n';
+
+/**
+ * Internal dependencies
+ */
+import type { AiChatRequest, AiModel, AiMessage, AiPlatform, AiUsage } from '..';
+import { READ_TOOLS, getToolActivity } from '../tools/read-tools';
+import { EDIT_TOOL, describeApplied, readErrorMessage, runToolLoop } from '../tools/edit-tools';
+import { connectionLost, requestAnswer, type AnswerEvent } from '../stream/transport';
+
+/**
+ * The models the user can choose from: the latest model of each of the
+ * provider's tiers. The list is updated with the plugin, and only lists
+ * models that are released, not previews, and not scheduled to shut down.
+ */
+export const OPENAI_MODELS: AiModel[] = [
+	{
+		id: 'gpt-6.2-astra',
+		effort: 'low', // Default: not documented.
+	},
+	{
+		id: 'gpt-6.2-sol',
+		isDefault: true,
+		effort: 'low', // Default: not documented.
+	},
+	{
+		id: 'gpt-6.1-terra',
+		effort: 'low', // Default: medium.
+	},
+	{
+		id: 'gpt-6-luna',
+		effort: 'low', // Default: medium.
+	},
+];
+
+/**
+ * The model that answers when no other model is chosen.
+ */
+export const OPENAI_DEFAULT_MODEL = OPENAI_MODELS.find( ( model ) => model.isDefault )!.id;
+
+/**
+ * The edit tool, as a function of OpenAI's Responses API. It is made from
+ * the shared tool, so every provider gets the same tool.
+ */
+export const OPENAI_EDIT_TOOL = {
+	type: 'function',
+	name: EDIT_TOOL.name,
+	description: EDIT_TOOL.description,
+	parameters: EDIT_TOOL.input_schema,
+	// Strict mode needs every property to be required, which the tool does not want.
+	strict: false,
+};
+
+/**
+ * The read tools, as functions of OpenAI's Responses API.
+ */
+export const OPENAI_READ_TOOLS = READ_TOOLS.map( ( tool ) => ( {
+	type: 'function',
+	name: tool.name,
+	description: tool.description,
+	parameters: tool.input_schema,
+	strict: false,
+} ) );
+
+/**
+ * An item of the input or output of OpenAI's Responses API: a message, a
+ * function call, a function call's output, or the model's reasoning.
+ */
+type OpenAiItem = { type?: string; [ key: string ]: unknown };
+
+/**
+ * Converts the conversation into the input of OpenAI's Responses API.
+ *
+ * Earlier answers are sent as their text and edits, with the reference IDs
+ * of the blocks the edits added. The model's reasoning is not kept, and the API accepts a history without it.
+ *
+ * @param messages The conversation.
+ * @return The input items.
+ */
+export function toOpenAiInput( messages: AiMessage[] ): OpenAiItem[] {
+	return messages.flatMap( ( message, index ): OpenAiItem[] => {
+		if ( message.role === 'user' ) {
+			return [ { role: 'user', content: message.text } ];
+		}
+		const edits = message.edits ?? [];
+		const ids = edits.map( ( _, number ) => `call_edit_${ index }_${ number }` );
+		return [
+			...( message.text ? [ { role: 'assistant', content: message.text } ] : [] ),
+			...edits.map( ( edit, number ) => ( {
+				type: 'function_call',
+				call_id: ids[ number ],
+				name: EDIT_TOOL.name,
+				arguments: JSON.stringify( edit ),
+			} ) ),
+			...ids.map( ( id, number ) => ( {
+				type: 'function_call_output',
+				call_id: id,
+				output: describeApplied( message.editRefs?.[ number ] ),
+			} ) ),
+		];
+	} );
+}
+
+/**
+ * Builds the body of a request to OpenAI's Responses API.
+ *
+ * The relay sets the token limit of the answer, so the body leaves it out.
+ *
+ * Nothing is stored at OpenAI, so the reasoning comes back encrypted, to be
+ * sent again while the model goes on with the same answer. The effort is set
+ * when the model has one.
+ *
+ * @param system The system prompt.
+ * @param input  The input items.
+ * @param model  The model that answers.
+ * @return The request body.
+ */
+export function buildOpenAiBody(
+	system: string,
+	input: OpenAiItem[],
+	model = OPENAI_DEFAULT_MODEL
+) {
+	const effort = OPENAI_MODELS.find( ( option ) => option.id === model )?.effort;
+	return {
+		model,
+		instructions: system,
+		tools: [ OPENAI_EDIT_TOOL, ...OPENAI_READ_TOOLS ],
+		input,
+		store: false,
+		include: [ 'reasoning.encrypted_content' ],
+		...( effort && { reasoning: { effort } } ),
+	};
+}
+
+/**
+ * What a request to OpenAI answered.
+ */
+type OpenAiAnswer = {
+	/**
+	 * The answer's output items, as they are sent back to the model.
+	 */
+	output: OpenAiItem[];
+	/**
+	 * The function calls among them.
+	 */
+	calls: OpenAiItem[];
+};
+
+/**
+ * Streams OpenAI's answer through `onEvent`, and collects its output.
+ *
+ * @param events  The events of the answer.
+ * @param onEvent Called for each event of the answer.
+ * @return The answer.
+ */
+export async function readOpenAiStream(
+	events: AsyncIterable< AnswerEvent >,
+	onEvent: AiChatRequest[ 'onEvent' ]
+): Promise< OpenAiAnswer > {
+	const declined = __( 'The model declined to answer.', 'blocktune' );
+	const output: OpenAiItem[] = [];
+	let finished: { status?: string; incomplete_details?: { reason?: string } } | null = null;
+
+	for await ( const { data: payload } of events ) {
+		switch ( payload.type ) {
+			case 'response.output_item.added':
+				if ( payload.item?.type === 'reasoning' ) {
+					onEvent( { type: 'activity', activity: 'thinking' } );
+				} else if ( payload.item?.type === 'function_call' ) {
+					onEvent( { type: 'activity', activity: getToolActivity( payload.item.name ) } );
+				}
+				break;
+			case 'response.output_text.delta':
+				onEvent( { type: 'text', text: payload.delta } );
+				break;
+			case 'response.refusal.done':
+				throw new Error( declined );
+			case 'response.output_item.done':
+				output[ payload.output_index ] = payload.item;
+				break;
+			case 'response.completed':
+			case 'response.incomplete': {
+				finished = payload.response ?? {};
+				const used = payload.response?.usage;
+				if ( used ) {
+					const usage: AiUsage = {
+						// OpenAI counts cached tokens as part of `input_tokens`.
+						inputTokens: used.input_tokens ?? 0,
+						cachedInputTokens: used.input_tokens_details?.cached_tokens ?? 0,
+						outputTokens: used.output_tokens ?? 0,
+					};
+					onEvent( { type: 'usage', usage } );
+				}
+				break;
+			}
+			case 'response.failed':
+				throw new Error(
+					payload.response?.error?.message ?? __( 'The answer could not be loaded.', 'blocktune' )
+				);
+			case 'error':
+				throw new Error(
+					payload.message ??
+						payload.error?.message ??
+						__( 'The answer could not be loaded.', 'blocktune' )
+				);
+		}
+	}
+
+	// The stream ended before the answer was finished.
+	if ( ! finished ) {
+		throw connectionLost();
+	}
+	// Either can cut a function call off, so its edit is not applied.
+	if ( finished.status === 'incomplete' ) {
+		if ( finished.incomplete_details?.reason === 'content_filter' ) {
+			throw new Error( declined );
+		}
+		throw new Error( __( 'The answer was cut off because it was too long.', 'blocktune' ) );
+	}
+
+	const items = output.filter( Boolean );
+	return { output: items, calls: items.filter( ( item ) => item.type === 'function_call' ) };
+}
+
+/**
+ * Turns OpenAI's whole answer, when it is not streamed, into the events of
+ * a streamed one.
+ *
+ * @param answer The answer, a response.
+ * @return The events.
+ */
+export function toOpenAiEvents( answer: any ): AnswerEvent[] {
+	if ( ! Array.isArray( answer?.output ) ) {
+		throw new Error( __( 'The answer could not be read.', 'blocktune' ) );
+	}
+	const data: object[] = [];
+	answer.output.forEach( ( item: OpenAiItem, index: number ) => {
+		data.push( { type: 'response.output_item.added', output_index: index, item } );
+		if ( item.type === 'message' && Array.isArray( item.content ) ) {
+			for ( const part of item.content as { type?: string; text?: string }[] ) {
+				if ( part.type === 'output_text' ) {
+					data.push( {
+						type: 'response.output_text.delta',
+						output_index: index,
+						delta: part.text,
+					} );
+				} else if ( part.type === 'refusal' ) {
+					data.push( { type: 'response.refusal.done', output_index: index } );
+				}
+			}
+		}
+		data.push( { type: 'response.output_item.done', output_index: index, item } );
+	} );
+	const finished: Record< string, string > = {
+		failed: 'response.failed',
+		incomplete: 'response.incomplete',
+	};
+	data.push( { type: finished[ answer.status ] ?? 'response.completed', response: answer } );
+	return data.map( ( payload ) => ( { event: 'message', data: payload } ) );
+}
+
+/**
+ * Connects the AI assistant to OpenAI through the plugin's relay, which adds
+ * the site's API key on the server.
+ *
+ * @param model The model that answers.
+ * @return The connection.
+ */
+export function createOpenAiPlatform( model = OPENAI_DEFAULT_MODEL ): AiPlatform {
+	return {
+		chat( { system, messages, onEvent, read, signal } ) {
+			const input = toOpenAiInput( messages );
+			return runToolLoop(
+				{
+					readAnswer: ( onAnswerEvent ) =>
+						readOpenAiStream(
+							requestAnswer( {
+								provider: 'openai',
+								body: buildOpenAiBody( system, input, model ),
+								signal,
+								readError: readErrorMessage,
+								toEvents: toOpenAiEvents,
+							} ),
+							onAnswerEvent
+						),
+					getCalls: ( answer ) =>
+						answer.calls.length
+							? answer.calls.map( ( call ) => {
+									try {
+										return {
+											id: call.call_id as string,
+											name: call.name as string,
+											input: JSON.parse( call.arguments as string ),
+										};
+									} catch {
+										return {
+											id: call.call_id as string,
+											name: call.name as string,
+											input: call.arguments,
+											invalid: true,
+										};
+									}
+								} )
+							: null,
+					toResult: ( call, { text } ) => ( {
+						type: 'function_call_output',
+						call_id: call.id,
+						output: text,
+					} ),
+					// The output goes back unchanged, with its reasoning, so the model
+					// goes on from where it stopped.
+					append: ( answer, results ) => {
+						input.push( ...answer.output, ...results );
+					},
+				},
+				{ onEvent, read }
+			);
+		},
+	};
+}

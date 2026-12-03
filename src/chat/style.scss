@@ -1,0 +1,187 @@
+// The chat fills the sidebar below its header, and only the messages scroll.
+.blocktune-sidebar-area,
+// TODO: WordPress 7.1 ignores the `render` prop of `PluginSidebar`, so the
+// container has no class of its own there. Remove this selector when the
+// minimum supported WordPress version is 7.2.
+.interface-complementary-area:has(> .blocktune-sidebar) {
+	display: flex;
+	flex-direction: column;
+	overflow: hidden;
+}
+
+.blocktune-sidebar {
+	display: flex;
+	flex: 1 1 auto;
+	flex-direction: column;
+	min-height: 0;
+}
+
+.blocktune-sidebar__notice {
+	padding: var(--wpds-dimension-padding-lg);
+}
+
+.blocktune-chat {
+	flex: 1 1 auto;
+	min-height: 0;
+}
+
+.blocktune-chat__messages {
+	flex: 1 1 auto;
+	min-height: 0;
+	padding: var(--wpds-dimension-padding-lg);
+	overflow: auto;
+}
+
+.blocktune-chat__message {
+	overflow-wrap: anywhere;
+
+	&.is-user {
+		align-self: flex-end;
+		max-width: 85%;
+		padding: var(--wpds-dimension-padding-sm) var(--wpds-dimension-padding-md);
+		border-radius: var(--wpds-border-radius-md);
+		background: var(--wpds-color-background-surface-neutral-weak);
+		white-space: pre-wrap;
+	}
+}
+
+.blocktune-chat__note,
+.blocktune-chat__usage,
+.blocktune-chat__selection {
+	color: var(--wpds-color-foreground-content-neutral-weak);
+}
+
+// The error from the provider can be long, so it is folded away under the
+// short message.
+.blocktune-chat__error-details {
+	margin-top: var(--wpds-dimension-gap-xs);
+
+	summary {
+		cursor: pointer;
+	}
+
+	p {
+		max-height: 10em;
+		margin: var(--wpds-dimension-gap-xs) 0 0;
+		overflow-y: auto;
+	}
+}
+
+// Basic styles for the elements that the AI's Markdown answers turn into,
+// such as paragraphs, lists, code, and tables.
+.blocktune-chat__markdown {
+	transition: opacity 0.2s;
+
+	@media (prefers-reduced-motion: reduce) {
+		transition: none;
+	}
+
+	&.is-pending {
+		opacity: 0.5;
+	}
+
+	> :first-child {
+		margin-top: 0;
+	}
+
+	> :last-child {
+		margin-bottom: 0;
+	}
+
+	p,
+	ul,
+	ol,
+	pre,
+	blockquote,
+	table {
+		margin: 0 0 0.75em;
+	}
+
+	h1,
+	h2,
+	h3,
+	h4,
+	h5,
+	h6 {
+		margin: 1em 0 0.5em;
+		font-size: inherit;
+		font-weight: var(--wpds-typography-font-weight-emphasis);
+	}
+
+	ul,
+	ol {
+		padding-left: 1.5em;
+	}
+
+	ul {
+		list-style: disc;
+	}
+
+	code {
+		font-family: var(--wpds-typography-font-family-mono);
+	}
+
+	pre {
+		padding: var(--wpds-dimension-padding-sm);
+		overflow-x: auto;
+		border-radius: var(--wpds-border-radius-md);
+		background: var(--wpds-color-background-surface-neutral-weak);
+		overflow-wrap: normal;
+
+		// A block, so the newline that ends the code adds no empty line.
+		code {
+			display: block;
+			padding: 0;
+			font-size: var(--wpds-typography-font-size-xs);
+			line-height: var(--wpds-typography-line-height-xs);
+			background: none;
+		}
+	}
+
+	blockquote {
+		padding-left: 0.75em;
+		border-left: var(--wpds-border-width-md) solid var(--wpds-color-stroke-surface-neutral-weak);
+		color: var(--wpds-color-foreground-content-neutral-weak);
+	}
+
+	table {
+		display: block;
+		max-width: 100%;
+		overflow-x: auto;
+		border-collapse: collapse;
+		overflow-wrap: normal;
+	}
+
+	th,
+	td {
+		padding: 0.25em 0.5em;
+		border: var(--wpds-border-width-xs) solid var(--wpds-color-stroke-surface-neutral);
+		text-align: left;
+	}
+}
+
+// A block named in the answer is a button that looks like a link in the
+// text, underlined as the browser underlines a link.
+.blocktune-chat__block-link {
+	padding: 0;
+	border: 0;
+	background: none;
+	font: inherit;
+	text-decoration-line: underline;
+	cursor: pointer;
+}
+
+.blocktune-chat__composer {
+	flex: 0 0 auto;
+	padding: var(--wpds-dimension-padding-lg);
+	border-top: var(--wpds-border-width-xs) solid var(--wpds-color-stroke-surface-neutral-weak);
+}
+
+.blocktune-chat__input {
+	// The box grows with its text up to about eight lines.
+	textarea {
+		field-sizing: content;
+		max-height: 12em;
+		resize: none;
+	}
+}
